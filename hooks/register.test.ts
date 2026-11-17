@@ -1,28 +1,30 @@
 // Integration tests: run against the real engine with `claude plugin test .`
 import type { On } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
-import { COMPACT_INSTRUCTIONS, HANDOFF_ASK } from './register'
+import { HANDOFF_ASK } from './register'
 
 const MIN = 60_000
 
-// The engine's world beneath the mod: one desktop surface, a prompt box, recorded toasts and status.
+// The engine's world beneath the mod: one desktop surface, a prompt box, and an in-memory `$.state`
+// holding the cache window the bar reads (the tests inspect it through `flags`).
 const world = (on: On, env: Record<string, string> = {}) => {
   const clock = mock.clock(on)
   mock.env(on, env)
-  const seen = { toasts: [] as string[], status: undefined as string | undefined, box: '', compacts: [] as (string | undefined)[] }
+  const flags: Record<string, unknown> = {}
+  const seen = { box: '' }
   on('session.start', ($, e) => ({ cwd: e.cwd }))
   on('session.surfaces', () => ({ value: ['desktop'] }))
-  on('ui.status', ($, e) => { seen.status = e.text; return { value: undefined } })
-  on('ui.toast', ($, e) => { seen.toasts.push(e.text); return { value: undefined } })
+  on('state.get', ($, e) => ({ value: { value: flags[e.key], version: 1 } }))
+  on('state.set', ($, e) => {
+    flags[e.key] = e.value
+    return { value: { isSet: true, version: 1 } }
+  })
+  on('ui.status', () => ({ value: undefined }))
   on('command.register', ($, e) => ({ value: { command: e.name } }))
   on('prompt.read', () => ({ value: { text: seen.box, cursor: seen.box.length } }))
   on('prompt.fill', ($, e) => {
     seen.box = e.mode === 'replace' ? e.text : seen.box + e.text
     return { isFilled: true }
-  })
-  on('session.compact', ($, e) => {
-    seen.compacts.push(e.instructions)
-    return { skip: 'mocked' }
   })
   on('turn.step', async function* () {
     return {
@@ -30,7 +32,7 @@ const world = (on: On, env: Record<string, string> = {}) => {
       usage: { model: 'claude-opus-5-5', input_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 80_000, output_tokens: 100 },
     }
   })
-  return { clock, seen }
+  return { clock, seen, flags }
 }
 
 const start = async ($: any) => {
@@ -38,33 +40,23 @@ const start = async ($: any) => {
   for await (const _ of $.turn.step({ turnId: 't1', index: 0, model: 'claude-opus-5-5', messageCount: 1 })) { /* drain */ }
 }
 
-test('1h window: status shows countdown, auto-compacts once in last 5m', async ($, on) => {
-  const { clock, seen } = world(on)
+test('warmth tracks the cache window: 1 when fresh, half at 30m, 0 when cold', async ($, on) => {
+  const { clock, flags } = world(on)
   await start($)
-  expect(seen.status).toContain('cache ● 1h')
-
-  await clock.advance(50 * MIN)
-  expect(seen.compacts).toEqual([])
-
-  await clock.advance(6 * MIN)
-  expect(seen.compacts).toEqual([COMPACT_INSTRUCTIONS])
-  expect(seen.toasts).toEqual(['Auto-compact skipped: mocked'])
-  expect(seen.box).toBe('')
-
-  await clock.advance(3 * MIN)
-  expect(seen.compacts.length).toBe(1)
-
-  await clock.advance(2 * MIN)
-  expect(seen.status).toContain('🔴 cache ○ cold')
+  expect(flags.warmth).toEqual({ remaining: 3600, ttl: 3600 })
+  expect(flags.contextTokens).toBe(80_010)
+  await clock.advance(30 * MIN + 30_000)
+  expect((flags.warmth as any).remaining).toBe(1770)
+  await clock.advance(40 * MIN)
+  expect((flags.warmth as any).remaining).toBe(0)
 })
 
-test('5m window: auto-compacts in last minute', async ($, on) => {
-  const { clock, seen } = world(on, { FORCE_PROMPT_CACHING_5M: '1' })
+test('5m window: warmth counts down from 300 seconds', async ($, on) => {
+  const { clock, flags } = world(on, { FORCE_PROMPT_CACHING_5M: '1' })
   await start($)
+  expect(flags.warmth).toEqual({ remaining: 300, ttl: 300 })
   await clock.advance(3 * MIN)
-  expect(seen.compacts.length).toBe(0)
-  await clock.advance(MIN + 30_000)
-  expect(seen.compacts.length).toBe(1)
+  expect((flags.warmth as any).remaining).toBe(120)
 })
 
 test('/handoff appends to a draft and never duplicates', async ($, on) => {
